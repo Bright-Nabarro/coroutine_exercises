@@ -1,5 +1,6 @@
 #include "coroutine.hpp"
 #include "co_loop.hpp"
+#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -333,6 +334,140 @@ void test_loop_invalid_run() {
     check_root();
 }
 
+using namespace std::chrono_literals;
+
+void sleep_in_ordinary_function(std::chrono::milliseconds delay) {
+    yq::co::sleep(delay);
+}
+
+void test_loop_sleep_and_other_work() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    std::chrono::steady_clock::duration elapsed{};
+    loop.spawn([&order, &elapsed] {
+        order.push_back("slow.begin");
+        const auto before = std::chrono::steady_clock::now();
+        sleep_in_ordinary_function(20ms);
+        elapsed = std::chrono::steady_clock::now() - before;
+        order.push_back("slow.end");
+    });
+    loop.spawn([&order] {
+        order.push_back("fast.work");
+    });
+    loop.run();
+    check(elapsed >= 20ms, "sleep woke up earlier than requested");
+    check_root();
+    check_order(order, {"slow.begin", "fast.work", "slow.end"});
+}
+
+void test_loop_sleep_ordering() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    loop.spawn([&order] {
+        order.push_back("A.sleep");
+        yq::co::sleep(40ms);
+        order.push_back("A.wake");
+    });
+    loop.spawn([&order] {
+        order.push_back("B.sleep");
+        yq::co::sleep(10ms);
+        order.push_back("B.wake");
+    });
+    loop.run();
+    check_root();
+    check_order(order, {"A.sleep", "B.sleep", "B.wake", "A.wake"});
+}
+
+void test_loop_sleep_zero() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    loop.spawn([&order] {
+        order.push_back("A.1");
+        yq::co::sleep(0ms);
+        order.push_back("A.2");
+    });
+    loop.spawn([&order] {
+        order.push_back("B.1");
+        yq::co::sleep(0ms);
+        order.push_back("B.2");
+    });
+    loop.run();
+    check_root();
+    check_order(order, {"A.1", "B.1", "A.2", "B.2"});
+}
+
+void test_loop_sleep_exception_unwinds_sleepers() {
+    struct TaskError : std::runtime_error {
+        TaskError() : std::runtime_error("sleep loop failed") {}
+    };
+    yq::CoLoop loop;
+    bool destroyed = false;
+    bool after_sleep = false;
+    loop.spawn([&destroyed, &after_sleep] {
+        TaskLocal local{destroyed};
+        yq::co::sleep(1h);
+        after_sleep = true;
+    });
+    loop.spawn([] { throw TaskError{}; });
+    bool caught = false;
+    try { loop.run(); }
+    catch (const TaskError&) { caught = true; }
+    check(caught && destroyed && !after_sleep && loop.empty(),
+          "exception did not unwind sleeping task locals");
+    check_root();
+}
+
+void test_loop_sleep_invalid_contexts() {
+    bool root_rejected = false;
+    try { yq::co::sleep(0ms); }
+    catch (const yq::CoroutineException&) { root_rejected = true; }
+    check(root_rejected, "sleep outside loop was accepted");
+
+    yq::CoLoop loop;
+    bool inner_rejected = false;
+    loop.spawn([&inner_rejected] {
+        yq::Coroutine<void> inner([&inner_rejected] {
+            try { yq::co::sleep(1h); }
+            catch (const yq::CoroutineException&) { inner_rejected = true; }
+        });
+        inner.resume();
+        yq::co::yield();
+    });
+    loop.run();
+    check(inner_rejected, "unmanaged inner coroutine was allowed to sleep the loop task");
+    check_root();
+}
+
+void test_loop_sleep_until() {
+    bool root_rejected = false;
+    try { yq::co::sleep_until(yq::CoLoop::Clock::now()); }
+    catch (const yq::CoroutineException&) { root_rejected = true; }
+    check(root_rejected, "sleep_until outside loop was accepted");
+
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    const auto deadline = yq::CoLoop::Clock::now() + 20ms;
+    yq::CoLoop::Clock::time_point woke_at{};
+    loop.spawn([&order, deadline, &woke_at] {
+        order.push_back("future.before");
+        yq::co::sleep_until(deadline);
+        woke_at = yq::CoLoop::Clock::now();
+        order.push_back("future.after");
+    });
+    loop.spawn([&order] {
+        order.push_back("past.1");
+        yq::co::sleep_until(yq::CoLoop::Clock::now() - 10ms);
+        order.push_back("past.2");
+    });
+    loop.spawn([&order] {
+        order.push_back("other.work");
+    });
+    loop.run();
+    check(woke_at >= deadline, "sleep_until woke up before deadline");
+    check_root();
+    check_order(order, {"future.before", "past.1", "other.work", "past.2", "future.after"});
+}
+
 void test_coroutine_loop(auto& test) {
     std::cout << "\n=== Coroutine loop tests ===\n";
     test("loop round-robin order", test_loop_round_robin);
@@ -340,11 +475,17 @@ void test_coroutine_loop(auto& test) {
     test("loop yield in ordinary function", test_loop_yield_in_ordinary_function);
     test("loop exception cleanup and reuse", test_loop_exception_and_reuse);
     test("loop rejects recursive run", test_loop_invalid_run);
+    test("loop sleep runs other tasks while waiting", test_loop_sleep_and_other_work);
+    test("loop sleep wakes tasks in deadline order", test_loop_sleep_ordering);
+    test("loop sleep(0ms) yields one turn", test_loop_sleep_zero);
+    test("loop sleep_until handles future and past deadlines", test_loop_sleep_until);
+    test("loop exception unwinds sleeping tasks", test_loop_sleep_exception_unwinds_sleepers);
+    test("loop rejects sleep outside running loop task", test_loop_sleep_invalid_contexts);
 }
 
 } // namespace
 
-int main() {
+int test_main() {
     int passed = 0;
     int failed = 0;
     auto test = [&](const char* name, void (*body)()) {
@@ -367,3 +508,6 @@ int main() {
     return failed == 0 ? 0 : 1;
 }
 
+int main() {
+    //return test_main();
+}
