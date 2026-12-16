@@ -1,4 +1,5 @@
 #include "coroutine.hpp"
+#include "co_loop.hpp"
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -234,6 +235,113 @@ void test_coroutine(auto& test) {
     test("root yield rejection and task exception", test_root_yield_and_task_exception);
 }
 
+void yield_in_ordinary_function(std::vector<std::string>& order, const char* tag) {
+    order.push_back(std::string(tag) + ".before-yield");
+    yq::co::yield();
+    order.push_back(std::string(tag) + ".after-yield");
+}
+
+void test_loop_round_robin() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    loop.spawn([&order] {
+        order.push_back("A.1");
+        yq::co::yield();
+        order.push_back("A.2");
+    });
+    loop.spawn([&order](int count) {
+        for (int index = 1; index <= count; ++index) {
+            order.push_back("B." + std::to_string(index));
+            if (index < count) {
+                yq::co::yield();
+            }
+        }
+    }, 2);
+    check(order.empty(), "spawn executed the task immediately");
+    loop.run();
+    check(loop.empty(), "loop was not empty after run");
+    check_root();
+    check_order(order, {"A.1", "B.1", "A.2", "B.2"});
+}
+
+void test_loop_spawn_during_run() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    loop.spawn([&loop, &order] {
+        order.push_back("parent.1");
+        loop.spawn([&order] {
+            order.push_back("child.1");
+            yq::co::yield();
+            order.push_back("child.2");
+        });
+        yq::co::yield();
+        order.push_back("parent.2");
+    });
+    loop.spawn([&order] {
+        order.push_back("sibling.work");
+    });
+    loop.run();
+    check_root();
+    check_order(order, {"parent.1", "sibling.work", "child.1", "parent.2", "child.2"});
+}
+
+void test_loop_yield_in_ordinary_function() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+    loop.spawn([&order] { yield_in_ordinary_function(order, "A"); });
+    loop.spawn([&order] { order.push_back("B.work"); });
+    loop.run();
+    check_root();
+    check_order(order, {"A.before-yield", "B.work", "A.after-yield"});
+}
+
+void test_loop_exception_and_reuse() {
+    struct TaskError : std::runtime_error {
+        TaskError() : std::runtime_error("loop task failed") {}
+    };
+    yq::CoLoop loop;
+    bool destroyed = false;
+    bool queued_ran = false;
+    loop.spawn([&destroyed] {
+        TaskLocal local{destroyed};
+        yq::co::yield();
+    });
+    loop.spawn([] { throw TaskError{}; });
+    loop.spawn([&queued_ran] { queued_ran = true; });
+    bool caught = false;
+    try { loop.run(); }
+    catch (const TaskError&) { caught = true; }
+    check(caught && destroyed && !queued_ran && loop.empty(),
+          "loop exception did not unwind remaining tasks or clear the queue");
+    check_root();
+
+    int counter = 0;
+    loop.spawn([](int& value) { ++value; }, std::ref(counter));
+    loop.run();
+    check(counter == 1, "loop could not be reused after an exception");
+}
+
+void test_loop_invalid_run() {
+    yq::CoLoop loop;
+    bool rejected = false;
+    loop.spawn([&loop, &rejected] {
+        try { loop.run(); }
+        catch (const yq::CoroutineException&) { rejected = true; }
+    });
+    loop.run();
+    check(rejected, "recursive loop.run() was not rejected");
+    check_root();
+}
+
+void test_coroutine_loop(auto& test) {
+    std::cout << "\n=== Coroutine loop tests ===\n";
+    test("loop round-robin order", test_loop_round_robin);
+    test("loop spawn during run", test_loop_spawn_during_run);
+    test("loop yield in ordinary function", test_loop_yield_in_ordinary_function);
+    test("loop exception cleanup and reuse", test_loop_exception_and_reuse);
+    test("loop rejects recursive run", test_loop_invalid_run);
+}
+
 } // namespace
 
 int main() {
@@ -254,6 +362,7 @@ int main() {
         }
     };
     test_coroutine(test);
+    test_coroutine_loop(test);
     std::cout << "\nResult: " << passed << " passed, " << failed << " failed\n";
     return failed == 0 ? 0 : 1;
 }
