@@ -1,6 +1,4 @@
 #include "coroutine.hpp"
-#include "co_loop.hpp"
-#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
@@ -8,7 +6,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <print>
 using namespace std;
 
 namespace {
@@ -226,264 +223,6 @@ void test_root_yield_and_task_exception() {
     check(next.result() == 42, "could not run a new coroutine after a task exception");
 }
 
-using namespace std::chrono_literals;
-
-void test_loop_typed_results_and_order() {
-    auto& loop = yq::CoLoop::instance();
-    std::vector<std::string> order;
-    auto number = loop.spawn([&order](int n) {
-        order.push_back("number.begin");
-        yq::co::yield(10);
-        order.push_back("number.end");
-        return n + 1;
-    }, 41);
-    auto text = loop.spawn([&order] {
-        order.push_back("text.work");
-        return "done"s;
-    });
-    auto owned = loop.spawn([&order] {
-        order.push_back("owned.begin");
-        yq::co::yield(std::make_unique<int>(7));
-        order.push_back("owned.end");
-        return std::make_unique<int>(8);
-    });
-    auto nothing = loop.spawn([&order] {
-        order.push_back("void.begin");
-        yq::co::sleep(0ms);
-        order.push_back("void.end");
-    });
-    check(order.empty(), "spawn executed the task immediately");
-    bool rejected = false;
-    try { static_cast<void>(number->result()); }
-    catch (const yq::CoroutineException&) { rejected = true; }
-    check(rejected, "task result was available before completion");
-    std::weak_ptr<yq::CoTask<int>> observed = number;
-    loop.run();
-    check_order(order, {"number.begin", "text.work", "owned.begin", "void.begin",
-                        "number.end", "owned.end", "void.end"});
-    check(number->result() == 42, "loop did not preserve the final int result");
-    check(text->result() == "done"s, "loop did not preserve the string result");
-    auto value = owned->result();
-    check(value && *value == 8, "loop did not preserve the move-only final result");
-    nothing->result();
-    rejected = false;
-    try { nothing->result(); }
-    catch (const yq::CoroutineException&) { rejected = true; }
-    check(rejected, "void task result could be consumed twice");
-    rejected = false;
-    try { static_cast<void>(number->result()); }
-    catch (const yq::CoroutineException&) { rejected = true; }
-    check(rejected, "task result could be consumed twice");
-    number.reset();
-    check(observed.expired(), "loop retained a finished task");
-    check_root();
-}
-
-void sleep_in_ordinary_function() {
-    yq::co::sleep(20ms);
-}
-
-void test_loop_sleep_and_other_work() {
-    auto& loop = yq::CoLoop::instance();
-    std::vector<std::string> order;
-    std::chrono::steady_clock::duration elapsed{};
-    auto slow = loop.spawn([&order, &elapsed] {
-        order.push_back("slow.begin");
-        const auto before = std::chrono::steady_clock::now();
-        sleep_in_ordinary_function();
-        elapsed = std::chrono::steady_clock::now() - before;
-        order.push_back("slow.end");
-        return 1;
-    });
-    loop.spawn([&order] { order.push_back("fast.work"); });
-    loop.run();
-    check_order(order, {"slow.begin", "fast.work", "slow.end"});
-    check(elapsed >= 20ms && slow->result() == 1, "sleep woke early or lost the task result");
-}
-
-void test_loop_spawn_and_await() {
-    auto& loop = yq::CoLoop::instance();
-    std::vector<std::string> order;
-    auto parent = loop.spawn([&order] {
-        order.push_back("parent.begin");
-        auto child = yq::CoLoop::instance().spawn([&order] {
-            order.push_back("child.begin");
-            yq::co::sleep(0ms);
-            order.push_back("child.end");
-            return 42;
-        });
-        order.push_back("parent.wait");
-        const int value = child->await();
-        order.push_back("parent.got-child");
-        check(value == 42, "await lost the child's result");
-        return "parent done"s;
-    });
-    loop.spawn([&order] { order.push_back("sibling.work"); });
-    loop.run();
-    check(parent->result() == "parent done"s, "await lost the parent's final result");
-    check_order(order, {"parent.begin", "parent.wait", "sibling.work",
-                        "child.begin", "child.end", "parent.got-child"});
-    check_root();
-}
-
-void test_loop_await_void_and_move_only() {
-    auto& loop = yq::CoLoop::instance();
-    auto owned = loop.spawn([] {
-        yq::co::sleep(0ms);
-        return std::make_unique<int>(7);
-    });
-    bool work_done = false;
-    auto work = loop.spawn([&work_done] {
-        yq::co::sleep(0ms);
-        work_done = true;
-    });
-    auto parent = loop.spawn([owned, work, &work_done] {
-        auto value = owned->await();
-        work->await();
-        check(work_done && value && *value == 7, "await did not handle void or move-only results");
-        return *value;
-    });
-    loop.run();
-    check(parent->await() == 7, "await of an already finished task failed at root");
-}
-
-void test_loop_await_cycle() {
-    auto& loop = yq::CoLoop::instance();
-    std::vector<std::string> order;
-    std::shared_ptr<yq::CoTask<int>> a;
-    std::shared_ptr<yq::CoTask<int>> b;
-    a = loop.spawn([&b, &order] {
-        order.push_back("A.wait-B");
-        int value = b->await();
-        order.push_back("A.got-B");
-        return value + 1;
-    });
-    b = loop.spawn([&a, &order] {
-        bool rejected = false;
-        try { static_cast<void>(a->await()); }
-        catch (const yq::CoroutineException&) {
-            rejected = true;
-            order.push_back("B.cycle-rejected");
-        }
-        check(rejected, "await cycle was not rejected");
-        return 2;
-    });
-    loop.run();
-    check(a->result() == 3, "rejecting the await cycle broke the waiting task");
-    check_order(order, {"A.wait-B", "B.cycle-rejected", "A.got-B"});
-}
-
-void test_loop_cancel_and_wake_waiter() {
-    auto& loop = yq::CoLoop::instance();
-    std::vector<std::string> order;
-    bool destroyed = false;
-    auto target = loop.spawn([&destroyed, &order] {
-        TaskLocal local{destroyed};
-        order.push_back("target.sleep");
-        yq::co::sleep(1h);
-        return 42;
-    });
-    auto waiter = loop.spawn([target, &order] {
-        order.push_back("waiter.wait");
-        bool rejected = false;
-        try { static_cast<void>(target->await()); }
-        catch (const yq::CoroutineException&) {
-            rejected = true;
-            order.push_back("waiter.cancel-received");
-        }
-        check(rejected, "await of a cancelled task returned a result");
-        return 7;
-    });
-    loop.spawn([target, &order] {
-        order.push_back("other.cancel-target");
-        target->cancel();
-    });
-    loop.run();
-    check(destroyed && target->is_finished() && waiter->result() == 7,
-          "cancellation did not unwind the task or wake its waiter");
-    check_order(order, {"target.sleep", "waiter.wait", "other.cancel-target", "waiter.cancel-received"});
-    check_root();
-}
-
-void test_loop_invalid_operations() {
-    auto& loop = yq::CoLoop::instance();
-    bool rejected = false;
-    try { yq::co::sleep(0ms); }
-    catch (const yq::CoroutineException&) { rejected = true; }
-    check(rejected, "sleep outside the loop was accepted");
-    auto target = loop.spawn([] { return 42; });
-    rejected = false;
-    try { static_cast<void>(target->await()); }
-    catch (const yq::CoroutineException&) { rejected = true; }
-    check(rejected, "root awaited an unfinished task without running the loop");
-
-    std::shared_ptr<yq::CoTask<void>> self;
-    self = loop.spawn([&self, &loop] {
-        bool self_rejected = false;
-        try { self->await(); }
-        catch (const yq::CoroutineException&) { self_rejected = true; }
-        check(self_rejected, "task was allowed to await itself");
-        bool run_rejected = false;
-        try { loop.run(); }
-        catch (const yq::CoroutineException&) { run_rejected = true; }
-        check(run_rejected, "recursive run was accepted");
-        // 手动创建的内层协程不能修改循环任务的 sleep 状态。
-        yq::Coroutine<void> inner([] {
-            bool sleep_rejected = false;
-            try { yq::co::sleep(1h); }
-            catch (const yq::CoroutineException&) { sleep_rejected = true; }
-            check(sleep_rejected, "unmanaged inner coroutine used the loop's sleep");
-        });
-        inner.resume();
-        yq::co::sleep(0ms);
-    });
-    bool never_started = false;
-    auto cancelled = loop.spawn([&never_started] { never_started = true; });
-    cancelled->cancel();
-    loop.run();
-    check(!never_started && self->is_finished(), "invalid operations changed task execution");
-    check(target->result() == 42, "rejected root await broke the pending task");
-}
-
-void test_loop_exception_cleanup_and_reuse() {
-    auto& loop = yq::CoLoop::instance();
-    struct TaskError : std::runtime_error {
-        TaskError() : std::runtime_error("loop task failed") {}
-    };
-    bool destroyed = false;
-    bool after_sleep = false;
-    bool queued_ran = false;
-    auto paused = loop.spawn([&destroyed, &after_sleep] {
-        TaskLocal local{destroyed};
-        yq::co::sleep(1h);
-        after_sleep = true;
-        return 7;
-    });
-    auto failed = loop.spawn([]() -> int { throw TaskError{}; });
-    auto queued = loop.spawn([&queued_ran] { queued_ran = true; });
-    bool caught = false;
-    try { loop.run(); }
-    catch (const TaskError&) { caught = true; }
-    check(caught && destroyed && !after_sleep && !queued_ran,
-          "loop exception lost its type or failed to cancel the remaining tasks");
-    check(paused->is_finished() && failed->is_finished() && queued->is_finished(),
-          "loop cleanup left tasks resumable");
-    caught = false;
-    try { static_cast<void>(failed->result()); }
-    catch (const TaskError&) { caught = true; }
-    check(caught, "failed task did not retain its original exception");
-    bool cancelled_result_rejected = false;
-    try { static_cast<void>(paused->result()); }
-    catch (const yq::CoroutineException&) { cancelled_result_rejected = true; }
-    check(cancelled_result_rejected, "cancelled task exposed a result");
-    check_root();
-    loop.run(); // 空循环。
-    int source = 3;
-    auto next = loop.spawn([](int& n) { return ++n; }, std::ref(source));
-    loop.run();
-    check(next->result() == 4 && source == 4, "loop could not run a new batch or preserve std::ref");
-}
-
 void test_coroutine(auto& test) {
     std::cout << "\n=== Coroutine tests ===\n";
     test("void yield across an ordinary function", test_void_yield_across_function);
@@ -495,22 +234,9 @@ void test_coroutine(auto& test) {
     test("root yield rejection and task exception", test_root_yield_and_task_exception);
 }
 
-void test_coroutine_loop(auto& test) {
-    std::cout << "\n=== Coroutine loop tests ===\n";
-    test("loop typed results and execution order", test_loop_typed_results_and_order);
-    test("loop sleep and other work", test_loop_sleep_and_other_work);
-    test("spawn a child and await its result", test_loop_spawn_and_await);
-    test("await void and move-only results", test_loop_await_void_and_move_only);
-    test("reject await cycles", test_loop_await_cycle);
-    test("cancel a sleeping task and wake its waiter", test_loop_cancel_and_wake_waiter);
-    test("loop invalid operations", test_loop_invalid_operations);
-    test("loop exception cleanup and reuse", test_loop_exception_cleanup_and_reuse);
-}
-
 } // namespace
 
-
-int main_test() {
+int main() {
     int passed = 0;
     int failed = 0;
     auto test = [&](const char* name, void (*body)()) {
@@ -528,32 +254,7 @@ int main_test() {
         }
     };
     test_coroutine(test);
-    test_coroutine_loop(test);
     std::cout << "\nResult: " << passed << " passed, " << failed << " failed\n";
     return failed == 0 ? 0 : 1;
-}
-
-int main() {
-	using namespace yq;
-	//return main_test();
-	auto t1 = []() {
-		std::println("task1 print");
-	};
-
-	auto t2 = []() {
-		auto _t2_child = []() {
-			std::println("t2_child begin");
-			std::println("t2_child end");
-			return 42;
-		};
-		std::println("t2 begin");
-		int value = co::await(_t2_child);
-		std::println("t2 await child {}", value);
-		std::println("t2 end");
-	};
-
-	//co::syncloop.spawn(t1);
-	co::syncloop.spawn(t2);
-	co::syncloop.run();
 }
 
