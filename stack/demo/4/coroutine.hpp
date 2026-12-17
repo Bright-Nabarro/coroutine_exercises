@@ -8,6 +8,7 @@
 #include <system_error>
 #include <utility>
 #include <cassert>
+#include <cstddef>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -151,6 +152,7 @@ protected:
 	CoroutineBase() = default;
 };
 
+
 template<typename R = void>
 class Coroutine : public CoroutineBase
 {
@@ -165,6 +167,7 @@ public:
 	{
 	}
 
+	// 构造函数不进TLS链表，所以Ready状态的co只需要清理Fiber
 	template<typename Func, typename... Args>
 		// 防止复制构造等出现
 		requires (!std::is_same_v<std::remove_cvref_t<Func>, Coroutine>
@@ -192,7 +195,7 @@ public:
 #ifdef CO_USE_FIBER
 		assert(core->handle == nullptr);
 		CoroutineCore::ensure_root_context();
-		core->handle = CreateFiber(m_handle->core.stack_size, Coroutine<R>::context_entry, this);
+		core->handle = CreateFiber(m_handle->core.stack_size, Coroutine<R>::context_entry, nullptr);
 		if (!core->handle)
 		{
 			const DWORD error = GetLastError();
@@ -218,18 +221,35 @@ public:
 	Coroutine(const Coroutine&) = delete;
 	Coroutine& operator=(const Coroutine&) = delete;
 
+	// 暂时只支持没有运行的协程进行移动
+	Coroutine(Coroutine&& co) noexcept
+	{
+		if (co.status() != CoroutineStatus::Ready) {
+			abort();
+		}
+
+		m_handle = std::move(co.m_handle);
+	}
+
+	Coroutine& operator=(Coroutine&& co) noexcept {
+		if (co.status() != CoroutineStatus::Ready ||
+			status() != CoroutineStatus::Ready) {
+			abort();
+		}
+
+		if (this != &co) {
+			clear();
+			m_handle = std::move(co.m_handle);
+		}
+
+		return *this;
+	}
+
 	~Coroutine() override
 	{
 		if (this != static_cast<void*>(&CoroutineCore::co_root))
 		{
-			if (!is_finished())
-			{
-				cancel();
-			}
-#ifdef CO_USE_FIBER
-			DeleteFiber(m_handle->core.handle);
-#endif
-			m_handle = nullptr;
+			clear();
 		}
 	}
 
@@ -329,6 +349,22 @@ public:
 	}
 
 private:
+	void clear() noexcept {
+		if (!m_handle) {
+			return;
+		}
+
+		if (!is_finished() && status() != CoroutineStatus::Ready
+			&& status() != CoroutineStatus::Uninitailized)
+		{
+			cancel();
+		}
+#ifdef CO_USE_FIBER
+		DeleteFiber(m_handle->core.handle);
+#endif
+		m_handle = nullptr;
+	}
+
 	void check_exception() const {
 		if (m_handle->core.excepted) {
 			std::rethrow_exception(m_handle->core.excepted);

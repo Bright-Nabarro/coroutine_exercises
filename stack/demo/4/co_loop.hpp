@@ -25,8 +25,14 @@ public:
     void spawn(Func&& func, Args&&... args) {
         using Result = std::remove_cvref_t<std::invoke_result_t<
             std::decay_t<Func>, std::decay_t<Args>...>>;
-        m_ready.push_back(std::make_unique<Coroutine<Result>>(
-            std::forward<Func>(func), std::forward<Args>(args)...));
+
+        add_task<Result>(Coroutine<Result>(std::forward<Func>(func), std::forward<Args>(args)...));
+    }
+
+
+    template<typename Result>
+    void add_co(Coroutine<Result>&& co) {
+        add_task(std::move(co));
     }
 
     template<typename Rep, typename Period>
@@ -130,6 +136,11 @@ private:
             m_ready.push_back(std::move(it->second));
             m_sleeping.erase(it);
         }
+    }
+
+    template<typename Result>
+    void add_task(Coroutine<Result>&& co) {
+        m_ready.push_back(std::make_unique<Coroutine<Result>>(std::move(co)));
     }
 
     inline static thread_local CoLoop* s_current_loop{nullptr};

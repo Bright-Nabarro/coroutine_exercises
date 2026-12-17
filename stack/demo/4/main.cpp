@@ -4,6 +4,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <print>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -509,5 +510,8 @@ int test_main() {
 }
 
 int main() {
-    //return test_main();
+    return test_main();
+    //yq::CoLoop loop;
+    //loop.spawn([](){std::println("hello world");});
+    //loop.run();
 }
