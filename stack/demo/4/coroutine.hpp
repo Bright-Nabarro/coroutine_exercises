@@ -8,7 +8,7 @@
 #include <system_error>
 #include <utility>
 #include <cassert>
-#include <cstddef>
+#include <cstdlib>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -233,8 +233,8 @@ public:
 
 	Coroutine& operator=(Coroutine&& co) noexcept {
 		if (co.status() != CoroutineStatus::Ready ||
-			status() != CoroutineStatus::Ready) {
-			abort();
+			(status() != CoroutineStatus::Ready && status() != CoroutineStatus::Uninitailized)) {
+			std::abort();
 		}
 
 		if (this != &co) {
@@ -345,6 +345,9 @@ public:
 
 	constexpr CoroutineStatus status() const noexcept override
 	{
+		if (!m_handle) {
+			return CoroutineStatus::Uninitailized;
+		}
 		return m_handle->core.status;
 	}
 

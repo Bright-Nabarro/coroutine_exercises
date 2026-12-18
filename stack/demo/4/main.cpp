@@ -226,6 +226,40 @@ void test_root_yield_and_task_exception() {
     check(next.result() == 42, "could not run a new coroutine after a task exception");
 }
 
+void test_coroutine_move() {
+    std::vector<std::string> order;
+    yq::Coroutine<int> source([&order] {
+        order.push_back("source.1");
+        yq::co::yield(10);
+        order.push_back("source.2");
+        return 20;
+    });
+    yq::Coroutine<int> moved_ctor(std::move(source));
+    check(source.status() == yq::CoroutineStatus::Uninitailized,
+          "moved-from coroutine did not become uninitialized");
+    check(moved_ctor.status() == yq::CoroutineStatus::Ready,
+          "move-constructed coroutine is not ready");
+
+    yq::Coroutine<int> target([&order] {
+        order.push_back("target.unused");
+        return 99;
+    });
+    target = std::move(moved_ctor);
+    check(moved_ctor.status() == yq::CoroutineStatus::Uninitailized,
+          "move-assigned source did not become uninitialized");
+
+    source = std::move(target);
+    check(target.status() == yq::CoroutineStatus::Uninitailized,
+          "reassigned source did not become uninitialized");
+
+    source.resume();
+    check(source.result() == 10 && !source.is_finished(), "moved coroutine pause value is wrong");
+    source.resume();
+    check(source.result() == 20 && source.is_finished(), "moved coroutine final value is wrong");
+    check_root();
+    check_order(order, {"source.1", "source.2"});
+}
+
 void test_coroutine(auto& test) {
     std::cout << "\n=== Coroutine tests ===\n";
     test("void yield across an ordinary function", test_void_yield_across_function);
@@ -235,6 +269,7 @@ void test_coroutine(auto& test) {
     test("move-only pause and final values", test_move_only_results);
     test("cancellation unwinds task locals and rejects a new yield", test_cancellation_cleanup);
     test("root yield rejection and task exception", test_root_yield_and_task_exception);
+    test("move construct and move assign ready coroutine", test_coroutine_move);
 }
 
 void yield_in_ordinary_function(std::vector<std::string>& order, const char* tag) {
@@ -469,6 +504,48 @@ void test_loop_sleep_until() {
     check_order(order, {"future.before", "past.1", "other.work", "past.2", "future.after"});
 }
 
+void test_loop_add_task() {
+    yq::CoLoop loop;
+    std::vector<std::string> order;
+
+    yq::Coroutine<void> first([&order] {
+        order.push_back("first.1");
+        yq::co::yield();
+        order.push_back("first.2");
+    });
+    yq::Coroutine<int> second([&order] {
+        order.push_back("second.work");
+        return 7;
+    });
+    loop.add_task(std::move(first));
+    loop.add_task(std::move(second));
+    check(first.status() == yq::CoroutineStatus::Uninitailized,
+          "add_task did not move out coroutine");
+
+    bool moved_from_rejected = false;
+    try { loop.add_task(std::move(first)); }
+    catch (const yq::CoroutineException&) { moved_from_rejected = true; }
+    check(moved_from_rejected, "add_task accepted a moved-from coroutine");
+
+    yq::Coroutine<void> suspended([] { yq::co::yield(); });
+    suspended.resume();
+    bool suspended_rejected = false;
+    try { loop.add_task(std::move(suspended)); }
+    catch (const yq::CoroutineException&) { suspended_rejected = true; }
+    check(suspended_rejected, "add_task accepted a suspended coroutine");
+
+    yq::Coroutine<void> finished([] {});
+    finished.resume();
+    bool finished_rejected = false;
+    try { loop.add_task(std::move(finished)); }
+    catch (const yq::CoroutineException&) { finished_rejected = true; }
+    check(finished_rejected, "add_task accepted a finished coroutine");
+
+    loop.run();
+    check_root();
+    check_order(order, {"first.1", "second.work", "first.2"});
+}
+
 void test_coroutine_loop(auto& test) {
     std::cout << "\n=== Coroutine loop tests ===\n";
     test("loop round-robin order", test_loop_round_robin);
@@ -482,6 +559,7 @@ void test_coroutine_loop(auto& test) {
     test("loop sleep_until handles future and past deadlines", test_loop_sleep_until);
     test("loop exception unwinds sleeping tasks", test_loop_sleep_exception_unwinds_sleepers);
     test("loop rejects sleep outside running loop task", test_loop_sleep_invalid_contexts);
+    test("loop add_task accepts ready and rejects invalid states", test_loop_add_task);
 }
 
 } // namespace

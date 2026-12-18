@@ -32,6 +32,9 @@ public:
 
     template<typename Result>
     void add_task(Coroutine<Result>&& co) {
+        if (co.status() != CoroutineStatus::Ready) {
+            throw CoroutineException{"task coroutine must be ready"};
+        }
         m_ready.push_back(std::make_unique<Coroutine<Result>>(std::move(co)));
     }
 
