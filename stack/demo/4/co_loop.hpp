@@ -31,8 +31,20 @@ public:
 
 
     template<typename Result>
-    void add_co(Coroutine<Result>&& co) {
-        add_task(std::move(co));
+    void add_task(Coroutine<Result>&& co) {
+        m_ready.push_back(std::make_unique<Coroutine<Result>>(std::move(co)));
+    }
+
+    template<typename Rep, typename Period, typename Result>
+    void register_tick(std::chrono::duration<Rep, Period> delay, Coroutine<Result>&& co) {
+        
+    }
+
+    template<typename Rep, typename Period, typename Result, typename Func>
+        requires std::invocable<std::decay_t<Func>>
+        && std::same_as<std::remove_cvref_t<std::invoke_result_t<std::decay_t<Func>>>, bool>
+    void register_persist_tick(std::chrono::duration<Rep, Period> delay, Coroutine<Result>&& co, Func&& func) {
+        
     }
 
     template<typename Rep, typename Period>
@@ -107,6 +119,7 @@ public:
                         m_sleeping.emplace(*m_pending_wake_at, std::move(task));
                         m_pending_wake_at.reset();
                     } else {
+                        // task yiled了，继续加入到队列
                         m_ready.push_back(std::move(task));
                     }
                 }
@@ -136,11 +149,6 @@ private:
             m_ready.push_back(std::move(it->second));
             m_sleeping.erase(it);
         }
-    }
-
-    template<typename Result>
-    void add_task(Coroutine<Result>&& co) {
-        m_ready.push_back(std::make_unique<Coroutine<Result>>(std::move(co)));
     }
 
     inline static thread_local CoLoop* s_current_loop{nullptr};
